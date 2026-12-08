@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, NavigableString
 
 
 def resolve_href(current_path: Path, href: str, base_dir: Path) -> str | None:
@@ -139,40 +139,45 @@ def _table_to_md(table) -> str:
 
 
 def _legacy_body_to_md(body) -> str:
-    """Convert legacy article body (H1–H6, P, TABLE, STRONG) to Markdown."""
-    lines = []
-    for elem in body.find_all(
-        ["h1", "h2", "h3", "h4", "h5", "h6", "p", "table", "pre"]
-    ):
-        tag = elem.name.lower()
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            level = int(tag[1])
-            lines.append(
-                "\n"
-                + "#" * level
-                + " "
-                + elem.get_text(separator=" ", strip=True)
-                + "\n\n"
+    """Keep article prose, including text outside paragraphs, in document order."""
+
+    def render(node, list_depth=0):
+        if isinstance(node, Comment):
+            return ""
+        if isinstance(node, NavigableString):
+            return re.sub(r"\s+", " ", str(node))
+        tag = node.name
+        if tag in {"script", "style", "template"}:
+            return ""
+        if tag in {"br", "hr"}:
+            return "\n"
+        if tag == "table":
+            return "\n" + _table_to_md(node)
+        if tag == "pre":
+            return "\n\n```\n" + node.get_text().strip("\n") + "\n```\n\n"
+        if tag in {"ul", "ol"}:
+            items = "".join(
+                render(child, list_depth + 1)
+                for child in node.children
+                if not isinstance(child, NavigableString) or child.strip()
             )
-        elif tag == "table":
-            tbl = _table_to_md(elem)
-            if tbl:
-                lines.append(tbl)
-        elif tag == "pre":
-            lines.append(
-                "```\n" + elem.get_text(separator="\n", strip=True) + "\n```\n\n"
-            )
-        elif tag == "p":
-            text = elem.get_text(separator=" ", strip=True)
-            if text:
-                # Inline links: keep [text](url)
-                for a in elem.find_all("a", href=True):
-                    a.replace_with(
-                        "[" + a.get_text(strip=True) + "](" + a["href"] + ")"
-                    )
-                text = elem.get_text(separator=" ", strip=True)
-                lines.append(text + "\n\n")
-    return "\n".join(lines).strip()
+            return "\n" + items + "\n"
+        content = "".join(render(child, list_depth) for child in node.children)
+        if tag == "a" and node.get("href") and content.strip():
+            start = content[: len(content) - len(content.lstrip())]
+            end = content[len(content.rstrip()) :]
+            return f"{start}[{content.strip()}]({node['href']}){end}"
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            return "\n\n" + "#" * int(tag[1]) + " " + content.strip() + "\n\n"
+        if tag == "li":
+            marker = "1." if node.parent.name == "ol" else "-"
+            indent = "  " * max(0, list_depth - 1)
+            return f"\n{indent}{marker} {content.lstrip(' ').rstrip()}\n"
+        if tag in {"article", "section", "div", "p", "blockquote", "dt", "dd"}:
+            return "\n\n" + content.strip() + "\n\n" if content.strip() else ""
+        return content
+
+    return render(body).strip()
 
 
 # Справка 1С: пробуем UTF-8, затем CP1251 (при ошибке декода UTF-8 для 1251-файлов)
@@ -432,6 +437,45 @@ def _v8sh_code_text(node: Any) -> str:
     return text
 
 
+def _v8sh_parameter_text(chapter) -> str:
+    nodes = _iter_v8sh_chapter_nodes(chapter)
+    rubric_params = _v8sh_rubric_params(nodes)
+    return "\n".join(rubric_params) if rubric_params else _v8sh_nodes_text(nodes)
+
+
+def extract_v8sh_overloads(soup: BeautifulSoup) -> list[dict[str, str]]:
+    """Associate the V8SH syntax variants with their own parameter sections."""
+    overloads: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    label = ""
+    for chapter in soup.find_all(class_="V8SH_chapter"):
+        heading = _v8sh_heading_text(chapter)
+        normalized = heading.rstrip(":").strip().casefold()
+        if normalized.startswith("вариант синтаксиса"):
+            label = heading.partition(":")[2].strip()
+            current = None
+        elif normalized == "синтаксис":
+            syntax = _v8sh_nodes_text(_iter_v8sh_chapter_nodes(chapter))
+            current = {"syntax": syntax} if syntax else None
+            if current is not None:
+                if label:
+                    current["label"] = label
+                overloads.append(current)
+            label = ""
+        elif current is not None:
+            if normalized == "параметры":
+                current["params"] = "\n".join(
+                    filter(None, (current.get("params"), _v8sh_parameter_text(chapter)))
+                )
+            elif normalized.startswith("описание варианта"):
+                current["description"] = _v8sh_nodes_text(_iter_v8sh_chapter_nodes(chapter))
+            elif normalized.startswith("возвращаемое значение варианта"):
+                current["returns"] = _v8sh_compact_prose(
+                    _v8sh_nodes_text(_iter_v8sh_chapter_nodes(chapter))
+                )
+    return overloads if len(overloads) > 1 else []
+
+
 def extract_v8sh_sections(soup: BeautifulSoup) -> dict[str, str]:
     """Extract normalized sections from V8SH help HTML for both Markdown and structured JSONL."""
     sections = {
@@ -465,13 +509,7 @@ def extract_v8sh_sections(soup: BeautifulSoup) -> dict[str, str]:
 
     params_chapter = _find_v8sh_chapter(soup, "Параметры")
     if params_chapter is not None:
-        params_nodes = _iter_v8sh_chapter_nodes(params_chapter)
-        rubric_params = _v8sh_rubric_params(params_nodes)
-        sections["params"] = (
-            "\n".join(rubric_params)
-            if rubric_params
-            else _v8sh_nodes_text(params_nodes)
-        )
+        sections["params"] = _v8sh_parameter_text(params_chapter)
 
     example_chapter = _find_v8sh_chapter(soup, "Пример")
     if example_chapter is not None:
@@ -623,7 +661,7 @@ def _extract_usual_inline_sections(
     _flush()
 
 
-def html_to_md_content(html_path) -> str:
+def html_to_md_content(html_path, *, full_body: bool = False) -> str:
     """
     Extract help article from HTML and return Markdown string.
     Sections: title, description, syntax, parameters, return value, examples, see also.
@@ -637,15 +675,13 @@ def html_to_md_content(html_path) -> str:
 
     # Legacy schema: no V8SH_pagetitle → structured body (H1→#, H2–H6, tables)
     title_tag = soup.find("h1", class_="V8SH_pagetitle")
-    if not title_tag:
+    if full_body or not title_tag:
         body = soup.find("body")
         if body:
             md_body = _legacy_body_to_md(body)
             if md_body.strip():
                 return _normalize_md_text(md_body.strip())
-        title = "Untitled"
-    else:
-        title = title_tag.get_text(strip=True)
+    title = title_tag.get_text(strip=True) if title_tag else "Untitled"
 
     lines: list[str] = []
     lines.append(f"# {title}\n")
@@ -697,12 +733,7 @@ def html_to_md_content(html_path) -> str:
         # Fallback: title + body text (catalog pages with only title)
         body = soup.find("body")
         if body:
-            from ..shared import env_config
-
-            lim = env_config.get_help_topic_body_max_chars()
             raw = body.get_text(separator="\n", strip=True)
-            if lim > 0:
-                raw = raw[:lim]
             out = f"# {title}\n\n" + raw
     return _normalize_md_text(out)
 

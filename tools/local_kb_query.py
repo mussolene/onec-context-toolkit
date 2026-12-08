@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
 import json
 import re
 import sqlite3
@@ -15,7 +14,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
-from onec_help.runtime_db import ensure_sqlite_db  # noqa: E402
+from onec_help.runtime_db import (  # noqa: E402
+    installed_platform_pack, open_readonly_db,
+)
 from onec_help.workspace_manifest import (  # noqa: E402
     load_workspace_manifest,
     resolve_target_pack,
@@ -36,10 +37,8 @@ def query_pack(
     if not query.strip() or not 1 <= limit <= 100:
         raise ValueError("Provide a non-empty query and a limit between 1 and 100")
     started = time.perf_counter()
-    path, _ = ensure_sqlite_db(db)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as con:
-        con.row_factory = sqlite3.Row
-        if con.execute("PRAGMA user_version").fetchone()[0] != 2:
+    with open_readonly_db(db, named_rows=True) as con:
+        if con.execute("SELECT user_version FROM pragma_user_version").fetchone()["user_version"] != 2:
             raise ValueError(
                 "Knowledge pack needs rebuilding with this toolkit (schema 2 required)"
             )
@@ -49,16 +48,21 @@ def query_pack(
             if len(chains) == 1:
                 identifier = chains[0]
         filters, params = [], []
+        fts_table = "release_notes_fts" if domain == "release_notes" else "docs_fts"
         if domain:
             filters.append("d.domain=?")
             params.append(domain)
         else:
-            filters.append("d.domain != 'api_examples'")
+            filters.append("d.domain NOT IN ('api_examples', 'release_notes')")
         if version:
+            versions = [version]
+            if domain == "release_notes" and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
+                versions.append(version.rsplit(".", 1)[0])
+            placeholders = ",".join("?" for _ in versions)
             filters.append(
-                "EXISTS (SELECT 1 FROM doc_versions v WHERE v.version=? AND v.doc_id=d.id)"
+                f"EXISTS (SELECT 1 FROM doc_versions v WHERE v.version IN ({placeholders}) AND v.doc_id=d.id)"
             )
-            params.append(version)
+            params.extend(versions)
         suffix = "".join(" AND " + f for f in filters)
         rows = con.execute(
             "SELECT d.* FROM docs d WHERE (d.name_key IN (?, ?) OR d.topic_key=?)"
@@ -134,13 +138,18 @@ def query_pack(
                         token,
                     )
                 terms.append('"' + token + '"*')
-            if terms:
+            if terms and (
+                domain != "release_notes"
+                or con.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='release_notes_fts'"
+                ).fetchone()
+            ):
                 fts = " OR ".join(terms)
                 rows = con.execute(
-                    "SELECT d.* FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid "
-                    "WHERE docs_fts MATCH ?"
+                    f"SELECT d.* FROM {fts_table} JOIN docs d ON d.id={fts_table}.rowid "
+                    f"WHERE {fts_table} MATCH ?"
                     + suffix
-                    + " ORDER BY bm25(docs_fts, 5.0, 1.0), d.id LIMIT ?",
+                    + f" ORDER BY bm25({fts_table}, 5.0, 1.0), d.id LIMIT ?",
                     [fts, *params, limit],
                 ).fetchall()
             route = "search"
@@ -165,6 +174,14 @@ def query_pack(
                 "versions": json.loads(row["versions_json"]),
                 "record_id": row["id"],
             }
+            if domain == "release_notes":
+                item.update(
+                    {
+                        key: record[key]
+                        for key in ("url", "source_url", "section")
+                        if record.get(key)
+                    }
+                )
             if detail == "full":
                 item["record"] = record
                 item["text"] = row["payload"]
@@ -172,6 +189,15 @@ def query_pack(
                 item.update(
                     {key: record[key] for key in compact_fields if record.get(key)}
                 )
+                if overloads := record.get("overloads"):
+                    item["overloads"] = [
+                        {
+                            key: overload[key]
+                            for key in ("syntax", "label")
+                            if overload.get(key)
+                        }
+                        for overload in overloads
+                    ]
                 text = str(
                     record.get("summary")
                     or record.get("description")
@@ -232,7 +258,7 @@ def main() -> int:
         else:
             if args.role != "platform":
                 raise ValueError("Specify --workspace-root or --db for this role")
-            db = REPO_ROOT / "artifacts" / "platform.kb.db.zst"
+            db = installed_platform_pack(REPO_ROOT / "artifacts")
             if not db.is_file():
                 raise ValueError(
                     "No bundled help. Run ensure --need platform with your HBK source, then query with --workspace-root"

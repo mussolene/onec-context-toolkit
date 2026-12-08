@@ -8,10 +8,20 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from onec_help.runtime_db import (  # noqa: E402
+    DEFAULT_PLATFORM_PACK, LEGACY_PLATFORM_PACK, PLATFORM_PACK_SELECTION, VFS_SUFFIX,
+)
+
 TEMPLATES_DIR = REPO_ROOT / "templates"
 MAIN_BUNDLE_DIRS = ("bin", "docs", "scripts", "src", "tools", "templates", "examples")
 MAIN_BUNDLE_FILES = ("README.md", "AGENTS.md", "pyproject.toml")
@@ -90,6 +100,14 @@ def _install_main_bundle(target: Path) -> None:
         old_template.unlink()
         if not any(old_template.parent.iterdir()):
             old_template.parent.rmdir()
+    artifacts = target / "artifacts"
+    selection = artifacts / PLATFORM_PACK_SELECTION
+    if (
+        not selection.exists()
+        and (artifacts / LEGACY_PLATFORM_PACK).is_file()
+        and not (artifacts / DEFAULT_PLATFORM_PACK).exists()
+    ):
+        _write(selection, json.dumps(LEGACY_PLATFORM_PACK) + "\n")
     for rel in MAIN_BUNDLE_DIRS:
         if (target / rel).is_dir():
             shutil.rmtree(target / rel)
@@ -197,7 +215,7 @@ def main() -> int:
     parser.add_argument(
         "--platform-pack",
         type=Path,
-        help="Include a built platform .db.zst for immediate offline lookup",
+        help="Include a built platform .db.zsvfs or .db.zst pack",
     )
     parser.add_argument(
         "--supplemental",
@@ -211,9 +229,9 @@ def main() -> int:
         parser.error("Use --workspace for Cursor")
     if args.platform_pack and (
         not args.platform_pack.is_file()
-        or not args.platform_pack.name.endswith(".db.zst")
+        or not args.platform_pack.name.endswith((VFS_SUFFIX, ".db.zst"))
     ):
-        parser.error("platform-pack must be an existing .db.zst file")
+        parser.error("platform-pack must be an existing .db.zsvfs or .db.zst file")
     if args.skills_dir:
         args.skills_dir = args.skills_dir.expanduser().resolve()
 
@@ -233,10 +251,28 @@ def main() -> int:
         else primary
     )
     if args.platform_pack:
-        destination = skill_root / "artifacts" / "platform.kb.db.zst"
+        seekable = args.platform_pack.name.endswith(VFS_SUFFIX)
+        artifacts = skill_root / "artifacts"
+        if seekable:
+            # Provision the existing skill environment before switching its pack.
+            subprocess.run(
+                [sys.executable, str(skill_root / "scripts" / "bootstrap.py"), "--deps-only"],
+                check=True,
+                stdout=sys.stderr,
+            )
+        destination = artifacts / (DEFAULT_PLATFORM_PACK if seekable else LEGACY_PLATFORM_PACK)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if args.platform_pack.resolve() != destination.resolve():
-            shutil.copy2(args.platform_pack, destination)
+        with tempfile.TemporaryDirectory(
+            prefix=".onec-platform-", dir=destination.parent
+        ) as tmp:
+            stage = Path(tmp)
+            selection = stage / PLATFORM_PACK_SELECTION
+            _write(selection, json.dumps(destination.name) + "\n")
+            if args.platform_pack.resolve() != destination.resolve():
+                staged_pack = stage / destination.name
+                shutil.copy2(args.platform_pack, staged_pack)
+                os.replace(staged_pack, destination)
+            os.replace(selection, artifacts / PLATFORM_PACK_SELECTION)
         installed["platform_pack"] = str(destination)
 
     print(

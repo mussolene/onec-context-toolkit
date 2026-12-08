@@ -1,10 +1,13 @@
-"""Open compressed packs through one source-specific, reusable local cache."""
+"""Open plain, archived, and seekable SQLite knowledge packs."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import sqlite3
 import tempfile
+from contextlib import closing, contextmanager
 from pathlib import Path
 from onec_help.zstd_compat import decompress_path
 
@@ -53,3 +56,58 @@ def ensure_sqlite_db(
         if old != cache:
             old.unlink(missing_ok=True)
     return cache, False
+
+
+# The suffix distinguishes seekable files from legacy single-stream archives.
+VFS_SUFFIX = ".db.zsvfs"
+DEFAULT_PLATFORM_PACK = "platform.kb" + VFS_SUFFIX
+LEGACY_PLATFORM_PACK = "platform.kb.db.zst"
+PLATFORM_PACK_SELECTION = "platform.pack.json"
+
+
+def installed_platform_pack(artifacts: Path) -> Path:
+    selection = artifacts / PLATFORM_PACK_SELECTION
+    if not selection.is_file():
+        return artifacts / DEFAULT_PLATFORM_PACK
+    name = json.loads(selection.read_text(encoding="utf-8"))
+    if name not in (DEFAULT_PLATFORM_PACK, LEGACY_PLATFORM_PACK):
+        raise ValueError(f"Invalid platform pack selection in {selection}")
+    return artifacts / name
+
+
+@contextmanager
+def open_readonly_db(path: Path, *, named_rows: bool = False):
+    path = path.expanduser().resolve(strict=True)
+    if not path.name.endswith(VFS_SUFFIX):
+        db, _ = ensure_sqlite_db(path)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as con:
+            if named_rows:
+                con.row_factory = sqlite3.Row
+            yield con
+        return
+
+    try:
+        import apsw
+        from pyzstd import SeekableFormatError, ZstdError
+        from onec_help.seekable_vfs import VFS_NAME
+    except ImportError as exc:
+        raise ValueError(
+            "Seekable SQLite requires APSW and pyzstd. Run bootstrap --deps-only."
+        ) from exc
+
+    try:
+        with closing(
+            apsw.Connection(
+                path.as_uri() + "?immutable=1",
+                flags=apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI,
+                vfs=VFS_NAME,
+            )
+        ) as con:
+            con.execute("PRAGMA temp_store=MEMORY")
+            if named_rows:
+                con.row_trace = lambda cursor, row: dict(
+                    zip((column[0] for column in cursor.description), row)
+                )
+            yield con
+    except (apsw.Error, SeekableFormatError, ZstdError) as exc:
+        raise sqlite3.DatabaseError(str(exc)) from exc

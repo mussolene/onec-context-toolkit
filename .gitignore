@@ -28,5 +28,6 @@ tools/1c/*.erf
 .env.*
 *.hbk
 *.db.zst
+*.db.zsvfs
 *.db-wal
 *.db-shm

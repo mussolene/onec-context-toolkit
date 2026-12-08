@@ -11,19 +11,20 @@ locally; no Docker, embedding service or API key is required for lookup.
 
 ## Start with the question
 
-For platform API or language questions, check whether `artifacts/platform.kb.db.zst`
-is included in this skill. If present, query it immediately:
+For platform API or language questions, use the included platform pack when available. The
+`artifacts/platform.kb.db.zsvfs` pack is queried directly and needs no extracted
+database cache:
 
 ```sh
 python3 scripts/onec_context.py query-kb --q "Структура.Вставить" --exact --json
 ```
 
-Pass `--version` for the project's platform version. A bundled version is not
-proof of availability on another version. If multiple definitions match, keep
-their versions separate. `--detail full` returns the preserved source record,
-as extracted by the builder. Separate examples require `--domain api_examples`.
-Compact results preserve
-parameters, returns, availability and restrictions; summaries can be shortened.
+Pass `--version` for the project's platform version and interpret each result
+in its matching version. Compact results show signatures, parameters, return
+values, availability and restrictions. Summaries can be shortened. Use
+`--detail full` to read the matching overload in `record.overloads` or a help
+article's full Markdown in `record.body`. Separate examples require
+`--domain api_examples`.
 
 If the skill has no suitable pack, use the workspace's pack:
 
@@ -50,6 +51,7 @@ on every question. HBK extraction is temporary; the resulting pack is persistent
 - Exact platform identifier: `query-kb --exact`; keep names such as `Тип.Метод` intact.
 - Questions can contain a full `Тип.Метод` identifier; the reader extracts it before searching.
 - Lexical full-text search: `query-kb --q ... --limit 5 --json`; read full records only for relevant hits.
+- Platform changes: `query-kb --domain release_notes --version VERSION --q ... --detail full --json`. A build filter also includes its family section. Cite the section version and source URL from the result.
 - Standards: `ensure --need standards --standards-dir /path/to/its-v8std`, then `query-kb --workspace-root /path/to/project --role standards --q ... --json`. Standards are a separate source, not automatically present in HBK.
 - Configuration facts: `ensure --need metadata --source-path /path/to/ConfigDump`, then `query-kb --workspace-root /path/to/project --role metadata --q ... --json`. Select `--target` when several configurations exist.
 - Logic and callers: `ensure --need code`, then resolve the code pack with `resolve-packs --role code --target ... --path-only` and use `query-code`.
@@ -62,10 +64,10 @@ For optional MCP access the same tools are available through `scripts/mcp_server
 
 Give the useful answer first. Cite the matched topic and relevant version when
 making a platform claim. Distinguish source facts from deductions about project
-code. Lexical search uses significant words and prefixes; inspect candidates rather than treating any hit as an answer. No match means unconfirmed, not proof that an API does not exist. A compact
-summary is not the full source. Use `--detail full` when the saved record is needed; it is not original HTML.
-After code changes, use the project's BSL diagnostics and tests when available.
-Neither a search hit nor an example proves that generated code works.
+code. Lexical search uses significant words and prefixes. Inspect the returned
+candidates and mark unmatched claims as unconfirmed in this pack. Use the local
+HBK for original HTML, images or editor resources. After code changes, use the
+project's BSL diagnostics and tests when available.
 
 ## References, loaded only when needed
 

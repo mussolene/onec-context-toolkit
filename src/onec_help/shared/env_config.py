@@ -36,10 +36,6 @@ def get_help_structured_dir() -> str:
     return str((REPO_ROOT / "build" / "kb_work" / "help_structured").resolve())
 
 
-def get_help_topic_body_max_chars() -> int:
-    return _int_env("LOCAL_KB_HELP_TOPIC_BODY_MAX_CHARS", 12000)
-
-
 def get_qdrant_host() -> str:
     return os.getenv("LOCAL_KB_QDRANT_HOST", "localhost")
 

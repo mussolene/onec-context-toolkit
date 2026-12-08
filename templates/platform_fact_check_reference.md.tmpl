@@ -6,9 +6,9 @@ Identify the exact platform version and full identifier, such as
 Do not assume English aliases have the same exact-match behavior as stored names.
 
 Read `--detail full` before asserting parameter order, return types, execution
-context or restrictions. Inspect the actual fields present. The extractor may
-not have preserved every fact in the original page. Search `api_examples`
-separately when an example is needed; examples can be separate records.
+context or restrictions. For an overloaded API, check the exact signature and
+its corresponding fields in `record.overloads`. For a help article, read its
+full Markdown in `record.body`. Search `api_examples` separately for examples.
 
 Without `--exact`, the reader tries an exact match and then lexical FTS5 search.
 A nearby search result is a candidate to inspect, not proof of the requested API.

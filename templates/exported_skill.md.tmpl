@@ -5,7 +5,9 @@ description: Read prepared local 1C help, standards, metadata, code and source f
 
 # Onec Context Bundle
 
-Run the tools from this bundle's directory. Python 3.11+ and Zstandard support
+Run the tools from this bundle's directory. Seekable `.db.zsvfs` packs
+need the `apsw` and `pyzstd` Python packages and are queried without extraction.
+Python 3.11+ and Zstandard support
 must already be available; this bundle does not bootstrap an environment.
 Read [README](README.md) for runtime requirements.
 
@@ -29,8 +31,12 @@ for a reader's `--db` argument. Never guess filenames.
 
 For knowledge packs, use `--q`, `--exact`, `--json` and the required `--version`.
 Without `--exact`, search uses exact matches first and then lexical FTS5.
-`--detail full` returns the preserved extracted record. Separate examples use
-`--domain api_examples`. Neither mode guarantees complete original HTML coverage.
+`--detail full` exposes overload details in `record.overloads` and the full
+Markdown of text articles in `record.body`. Original HTML, images and editor
+resources remain in the HBK source. Separate examples use `--domain api_examples`.
+For platform changes, query the platform pack with `--domain release_notes`,
+`--version VERSION` and `--detail full`. A build filter also includes its family
+section. Cite the recorded section version and source URL.
 Use the reader's `--help` before unfamiliar operations.
 
 ## Interpret evidence

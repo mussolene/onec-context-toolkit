@@ -23,6 +23,8 @@ import sys
 import time
 import tempfile
 from collections import Counter
+from collections.abc import Iterable
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from onec_help.runtime_db import VFS_SUFFIX, extract_once, open_readonly_db  # noqa: E402
 from onec_help.zstd_compat import compress_path as zstd_compress_path  # noqa: E402
 
 
@@ -101,15 +104,6 @@ def _versions_from_row(row: dict[str, Any]) -> list[str]:
     if isinstance(v, str) and v.strip():
         return [v.strip()]
     return []
-
-
-def _has_any_version(row: dict[str, Any], selected_versions: set[str]) -> bool:
-    if not selected_versions:
-        return True
-    versions = _versions_from_row(row)
-    if not versions:
-        return False
-    return any(v in selected_versions for v in versions)
 
 
 def _text_payload_from_help_row(row: dict[str, Any], max_chars: int) -> str:
@@ -515,15 +509,24 @@ def _finalize_docs_db(con: sqlite3.Connection) -> None:
     cur.execute(
         "INSERT OR IGNORE INTO doc_versions SELECT docs.id, j.value FROM docs, json_each(docs.versions_json) j"
     )
-    reader = con.execute("SELECT id, name, payload, record_json FROM docs")
-    while rows := reader.fetchmany(2000):
-        cur.executemany(
-            "INSERT INTO docs_fts(rowid, name, payload) VALUES (?, ?, ?)",
-            [
-                (rid, name, payload + " " + _record_search_text(json.loads(record)))
-                for rid, name, payload, record in rows
-            ],
+    indexes = [("docs_fts", "!=")]
+    if cur.execute("SELECT 1 FROM docs WHERE domain='release_notes' LIMIT 1").fetchone():
+        cur.execute(
+            "CREATE VIRTUAL TABLE release_notes_fts USING fts5(name, payload, content='')"
         )
+        indexes.append(("release_notes_fts", "="))
+    for table, comparison in indexes:
+        reader = con.execute(
+            f"SELECT id, name, payload, record_json FROM docs WHERE domain {comparison} 'release_notes'"
+        )
+        while rows := reader.fetchmany(2000):
+            cur.executemany(
+                f"INSERT INTO {table}(rowid, name, payload) VALUES (?, ?, ?)",
+                [
+                    (rid, name, payload + " " + _record_search_text(json.loads(record)))
+                    for rid, name, payload, record in rows
+                ],
+            )
     cur.execute("CREATE INDEX idx_docs_domain ON docs(domain)")
     cur.execute("CREATE INDEX idx_docs_version ON docs(version)")
     con.commit()
@@ -535,100 +538,198 @@ def _finalize_docs_db(con: sqlite3.Connection) -> None:
 
 def _pack_zstd(src_db: Path, out_zst: Path) -> int:
     _ensure_parent(out_zst)
-    _ensure_parent(out_zst)
-    fd, name = tempfile.mkstemp(prefix=".onec-pack-", suffix=".tmp", dir=out_zst.parent)
+    fd, name = tempfile.mkstemp(prefix=".onec-pack-", suffix=VFS_SUFFIX if out_zst.name.endswith(VFS_SUFFIX) else ".tmp", dir=out_zst.parent)
     os.close(fd)
     staging = Path(name)
     try:
-        size = zstd_compress_path(src_db, staging, level=6)
+        if out_zst.name.endswith(VFS_SUFFIX):
+            from onec_help.seekable_vfs import write_seekable_db
+
+            return_size = write_seekable_db(src_db, staging)
+            # Validate the generated file through the same VFS used by queries.
+            with open_readonly_db(staging) as db:
+                if db.execute("SELECT id FROM docs ORDER BY id LIMIT 1").fetchone() is None:
+                    raise ValueError("Built seekable SQLite pack is empty")
+        else:
+            return_size = zstd_compress_path(src_db, staging, level=6)
         os.replace(staging, out_zst)
-        return size
+        return return_size
     finally:
         staging.unlink(missing_ok=True)
 
 
+def _exact_help_key(row: dict[str, Any]) -> bytes:
+    content = {
+        key: value
+        for key, value in row.items()
+        if key not in {"id", "content_hash", "version", "versions"}
+    }
+    canonical = json.dumps(
+        content, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).digest()
+
+
+def _index_help_domain(
+    con: sqlite3.Connection,
+    domain: str,
+    sources: Iterable[tuple[Iterable[dict[str, Any]], set[str], bool]],
+    next_id: int,
+    max_payload_chars: int,
+) -> tuple[int, Counter[str]]:
+    """Store the first copy and union its version membership before indexing."""
+    insert = """
+        INSERT INTO docs(id, domain, name, topic_path, version, versions_json, payload, record_json)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+    """
+    groups: dict[bytes, tuple[int, set[str]]] = {}
+    updates: dict[int, set[str]] = {}
+    batch = []
+    for records, filt, exclude in sources:
+        for row in records:
+            all_versions = set(_versions_from_row(row))
+            versions = all_versions
+            if filt:
+                versions = all_versions - filt if exclude else all_versions & filt
+            if not versions:
+                continue
+            key = _exact_help_key(row)
+            if key in groups:
+                row_id, known = groups[key]
+                if versions - known:
+                    known.update(versions)
+                    updates[row_id] = known
+                continue
+            groups[key] = (next_id, versions)
+            ordered = sorted(versions)
+            if versions != all_versions:
+                row = {**row, "version": ordered[-1], "versions": ordered}
+            batch.append(
+                (
+                    next_id,
+                    domain,
+                    _name_from_row(row),
+                    _topic_path_from_row(row),
+                    ordered[0],
+                    json.dumps(ordered, ensure_ascii=False),
+                    _text_payload_from_help_row(row, max_chars=max_payload_chars),
+                    json.dumps(row, ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+            next_id += 1
+            if len(batch) >= 2000:
+                con.executemany(insert, batch)
+                batch.clear()
+    con.executemany(insert, batch)
+    version_updates = []
+    for row_id, versions in updates.items():
+        ordered = sorted(versions)
+        encoded = json.dumps(ordered, ensure_ascii=False)
+        version_updates.append((ordered[0], encoded, ordered[-1], encoded, row_id))
+    con.executemany(
+        """UPDATE docs SET version=?, versions_json=?,
+           record_json=json_set(record_json, '$.version', ?, '$.versions', json(?))
+           WHERE id=?""",
+        version_updates,
+    )
+    counts = Counter(version for _, versions in groups.values() for version in versions)
+    return len(groups), counts
+
+
 def _build_help_jsonl(
-    jsonl_dir: Path,
+    jsonl_dir: Path | None,
     db_path: Path,
     out_zst: Path,
     selected_versions: set[str],
     max_payload_chars: int,
     keep_db: bool,
+    *,
+    base_db: Path | None = None,
+    release_notes: tuple[Path, str] | None = None,
 ) -> BuildStats:
-    con = _create_docs_db(db_path)
-    cur = con.cursor()
+    files = {
+        Path(name).stem: jsonl_dir / name
+        for name in HELP_JSONL_FILES
+        if jsonl_dir is not None and (jsonl_dir / name).is_file()
+    }
+    if jsonl_dir is not None and not files:
+        raise ValueError(f"No structured help JSONL files found in {jsonl_dir}")
+    incoming: set[str] = set()
+    if base_db or selected_versions:
+        for path in files.values():
+            for row in _jsonl_iter(path):
+                incoming.update(_versions_from_row(row))
+    if missing := selected_versions - incoming:
+        raise ValueError(
+            f"Requested platform versions missing from input: {', '.join(sorted(missing))}"
+        )
+    refreshed = selected_versions or incoming
 
     domain_counts: Counter[str] = Counter()
     versions_seen: Counter[str] = Counter()
     rows_total = 0
-    raw_input_bytes = 0
-
-    for file_name in HELP_JSONL_FILES:
-        path = jsonl_dir / file_name
-        if not path.is_file():
-            continue
-        domain = file_name.replace(".jsonl", "")
-        raw_input_bytes += path.stat().st_size
-        batch: list[tuple[str, str, str, str, str, str, str]] = []
-        for row in _jsonl_iter(path):
-            if not _has_any_version(row, selected_versions):
-                continue
-            versions_all = _versions_from_row(row)
-            if not versions_all:
-                continue
-            versions = (
-                sorted(v for v in versions_all if v in selected_versions)
-                if selected_versions
-                else versions_all
-            )
-            if not versions:
-                continue
-            primary_version = versions[0]
-            for vv in versions:
-                versions_seen[vv] += 1
-            payload = _text_payload_from_help_row(row, max_chars=max_payload_chars)
-            item = (
-                domain,
-                _name_from_row(row),
-                _topic_path_from_row(row),
-                primary_version,
-                json.dumps(versions, ensure_ascii=False),
-                payload,
-                json.dumps(row, ensure_ascii=False, separators=(",", ":")),
-            )
-            batch.append(item)
-            if len(batch) >= 2000:
-                cur.executemany(
-                    """
-                    INSERT INTO docs(domain, name, topic_path, version, versions_json, payload, record_json)
-                    VALUES(?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    batch,
+    raw_input_bytes = sum(path.stat().st_size for path in files.values())
+    if release_notes:
+        raw_input_bytes += release_notes[0].stat().st_size
+    base = (
+        open_readonly_db(base_db)
+        if base_db
+        else nullcontext(None)
+    )
+    with base as previous, closing(_create_docs_db(db_path)) as con:
+        if previous is not None and previous.execute(
+            "pragma user_version"
+        ).fetchone() != (2,):
+            raise ValueError("The base help pack must use SQLite schema 2")
+        domains = [Path(name).stem for name in HELP_JSONL_FILES] + ["release_notes"]
+        if previous is not None:
+            base_domains = {
+                row[0] for row in previous.execute("SELECT DISTINCT domain FROM docs")
+            }
+            if not base_domains or base_domains - set(domains):
+                raise ValueError(
+                    "The base pack must contain platform help or release notes"
                 )
-                rows_total += len(batch)
-                domain_counts[domain] += len(batch)
-                batch.clear()
-        if batch:
-            cur.executemany(
-                """
-                INSERT INTO docs(domain, name, topic_path, version, versions_json, payload, record_json)
-                VALUES(?, ?, ?, ?, ?, ?, ?)
-                """,
-                batch,
-            )
-            rows_total += len(batch)
-            domain_counts[domain] += len(batch)
-            batch.clear()
-        con.commit()
+        for domain in domains:
+            sources = []
+            if previous is not None and not (
+                domain == "release_notes" and release_notes
+            ):
+                old_rows = previous.execute(
+                    "SELECT record_json FROM docs WHERE domain=? ORDER BY id", (domain,)
+                )
+                sources.append(
+                    (
+                        (json.loads(raw) for (raw,) in old_rows),
+                        refreshed if domain in files else set(),
+                        True,
+                    )
+                )
+            if domain in files:
+                sources.append((_jsonl_iter(files[domain]), selected_versions, False))
+            if domain == "release_notes" and release_notes:
+                from onec_help.help_core.release_notes import iter_release_notes
 
-    _finalize_docs_db(con)
-    con.close()
+                sources.append((iter_release_notes(*release_notes), set(), False))
+            stored, counts = _index_help_domain(
+                con, domain, sources, rows_total + 1, max_payload_chars
+            )
+            if domain == "release_notes" and release_notes and not stored:
+                raise ValueError(
+                    "The supplied release-notes document contains no changes"
+                )
+            rows_total += stored
+            if stored:
+                domain_counts[domain] = stored
+            if domain != "release_notes":
+                versions_seen.update(counts)
+            con.commit()
+        _finalize_docs_db(con)
 
     db_bytes = db_path.stat().st_size
     zst_bytes = _pack_zstd(db_path, out_zst)
     if not keep_db:
         db_path.unlink(missing_ok=True)
-
     return BuildStats(
         rows_total=rows_total,
         domain_counts=dict(domain_counts),
@@ -1070,7 +1171,7 @@ def _print_stats(title: str, stats: BuildStats) -> None:
     print(f"{title}: rows={stats.rows_total}")
     print(f"  input={stats.raw_input_bytes / 1024 / 1024:.1f} MB")
     print(f"  db={stats.db_bytes / 1024 / 1024:.1f} MB ({stats.db_path})")
-    print(f"  zst={stats.zst_bytes / 1024 / 1024:.1f} MB ({stats.zst_path})")
+    print(f"  archive={stats.zst_bytes / 1024 / 1024:.1f} MiB ({stats.zst_path})")
     if stats.domain_counts:
         print(f"  domains={stats.domain_counts}")
     if stats.versions_seen:
@@ -1078,6 +1179,15 @@ def _print_stats(title: str, stats: BuildStats) -> None:
 
 
 def _run_help(args: argparse.Namespace) -> None:
+    out_vfs = getattr(args, "out_vfs", None)
+    if out_vfs:
+        if not out_vfs.name.endswith(VFS_SUFFIX):
+            raise ValueError(f"--out-vfs requires the {VFS_SUFFIX} suffix")
+        if out_vfs.expanduser().resolve() == Path(args.db_path).expanduser().resolve():
+            raise ValueError("--out-vfs and --db-path must refer to different files")
+        args.out_zst = str(out_vfs)
+    elif str(getattr(args, "out_zst", "")).endswith(VFS_SUFFIX):
+        raise ValueError(f"Use --out-vfs to build a {VFS_SUFFIX} file")
     t0 = time.time()
     args.source_snapshot = (
         help_source_snapshot(
@@ -1096,7 +1206,21 @@ def _run_help(args: argparse.Namespace) -> None:
             file=sys.stderr,
             flush=True,
         )
-        jsonl_dir = _resolve_help_jsonl_dir(build_args)
+        base_pack = getattr(args, "base_pack", None)
+        build_args.base_db = None
+        build_args.base_sha256 = None
+        if base_pack:
+            source = Path(base_pack).expanduser().resolve(strict=True)
+            build_args.base_sha256 = _file_sha256(source)
+            if source.suffix == ".zst":
+                build_args.base_db = Path(scratch) / "base.db"
+                extract_once(source, build_args.base_db)
+            else:
+                build_args.base_db = source
+        if args.help_jsonl_dir or args.hbk_base or not base_pack:
+            jsonl_dir = _resolve_help_jsonl_dir(build_args)
+        else:
+            jsonl_dir = None
         destination_db = Path(args.db_path).expanduser().resolve()
         destination_db.parent.mkdir(parents=True, exist_ok=True)
         # All unfinished database files belong to this invocation, including failures.
@@ -1120,8 +1244,14 @@ def _run_help(args: argparse.Namespace) -> None:
             _write_manifest(Path(args.manifest).expanduser().resolve(), manifest)
 
 
-def _finish_help(args: argparse.Namespace, jsonl_dir: Path, t0: float) -> None:
+def _finish_help(args: argparse.Namespace, jsonl_dir: Path | None, t0: float) -> None:
     versions = set(args.platform or [])
+    release_notes = getattr(args, "release_notes", None)
+    notes_input = (
+        (Path(release_notes[0]).expanduser().resolve(strict=True), release_notes[1])
+        if release_notes
+        else None
+    )
     stats = _build_help_jsonl(
         jsonl_dir=jsonl_dir,
         db_path=Path(args.db_path).expanduser().resolve(),
@@ -1129,15 +1259,27 @@ def _finish_help(args: argparse.Namespace, jsonl_dir: Path, t0: float) -> None:
         selected_versions=versions,
         max_payload_chars=max(200, int(args.max_payload_chars)),
         keep_db=bool(args.keep_db),
+        base_db=args.base_db,
+        release_notes=notes_input,
     )
     manifest = {
         "kind": "help",
         "schema_version": 2,
+        "archive_format": "zstd_seekable_vfs" if getattr(args, "out_vfs", None) else "zstd",
         "source_snapshot": args.source_snapshot,
         "created_at": _now_iso(),
         "duration_sec": round(time.time() - t0, 3),
-        "source_jsonl_dir": str(jsonl_dir),
-        "source_jsonl_dir_manifest": _path_for_manifest(jsonl_dir),
+        "source_jsonl_dir": str(jsonl_dir) if jsonl_dir else None,
+        "source_jsonl_dir_manifest": _path_for_manifest(jsonl_dir)
+        if jsonl_dir
+        else None,
+        "base_pack_sha256": args.base_sha256,
+        "release_notes_source": {
+            "url": notes_input[1],
+            "sha256": _file_sha256(notes_input[0]),
+        }
+        if notes_input
+        else None,
         "selected_platforms": sorted(list(versions)),
         "stats": {
             "rows_total": stats.rows_total,
@@ -1150,6 +1292,10 @@ def _finish_help(args: argparse.Namespace, jsonl_dir: Path, t0: float) -> None:
             "zst_path": _path_for_manifest(stats.zst_path),
         },
     }
+    manifest["stats"]["archive_path"] = _path_for_manifest(stats.zst_path)
+    manifest["stats"]["archive_bytes"] = stats.zst_bytes
+    if getattr(args, "out_vfs", None):
+        del manifest["stats"]["zst_path"], manifest["stats"]["zst_bytes"]
     _write_manifest(Path(args.manifest).expanduser().resolve(), manifest)
     _print_stats("help kb built", stats)
 
@@ -1261,6 +1407,14 @@ def _parser() -> argparse.ArgumentParser:
             help="Use existing help JSONL dir (api_*.jsonl) as input.",
         )
         sp.add_argument(
+            "--base-pack", type=str,
+            help="Reuse an existing schema-2 help pack (.db, .db.zst, or .db.zsvfs).",
+        )
+        sp.add_argument(
+            "--release-notes", nargs=2, metavar=("HTML", "URL"),
+            help="Replace the release-notes layer from local vendor HTML and its source URL.",
+        )
+        sp.add_argument(
             "--hbk-base",
             type=str,
             default=None,
@@ -1360,7 +1514,11 @@ def _parser() -> argparse.ArgumentParser:
     add_common_help_flags(p_help)
     add_common_build_flags(p_help)
     p_help.add_argument("--db-path", type=str, default="build/kb.db")
-    p_help.add_argument("--out-zst", type=str, default="artifacts/kb.db.zst")
+    help_output = p_help.add_mutually_exclusive_group()
+    help_output.add_argument("--out-zst", type=str, default="artifacts/kb.db.zst")
+    help_output.add_argument(
+        "--out-vfs", type=Path, help="Build a directly queryable .db.zsvfs pack."
+    )
     p_help.add_argument("--manifest", type=str, default="artifacts/kb.manifest.json")
     p_help.set_defaults(func=_run_help)
 
@@ -1394,7 +1552,11 @@ def _parser() -> argparse.ArgumentParser:
     add_common_metadata_flags(p_all)
     add_common_build_flags(p_all)
     p_all.add_argument("--help-db-path", type=str, default="build/kb.db")
-    p_all.add_argument("--help-out-zst", type=str, default="artifacts/kb.db.zst")
+    all_help_output = p_all.add_mutually_exclusive_group()
+    all_help_output.add_argument("--help-out-zst", type=str, default="artifacts/kb.db.zst")
+    all_help_output.add_argument(
+        "--out-vfs", type=Path, help="Build the help layer as a directly queryable .db.zsvfs pack."
+    )
     p_all.add_argument(
         "--help-manifest", type=str, default="artifacts/kb.manifest.json"
     )

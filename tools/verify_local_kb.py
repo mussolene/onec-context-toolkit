@@ -16,7 +16,9 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from onec_help.runtime_db import ensure_sqlite_db  # noqa: E402
+from onec_help.runtime_db import (  # noqa: E402
+    VFS_SUFFIX, ensure_sqlite_db, installed_platform_pack, open_readonly_db,
+)
 from onec_help.workspace_manifest import load_workspace_manifest, manifest_targets, platform_pack  # noqa: E402
 
 
@@ -25,19 +27,16 @@ def _load_json(path: Path) -> dict:
 
 
 def _check_query(path: Path, query: str) -> tuple[int, list[tuple[str, str, str]]]:
-    db_path, _temp = ensure_sqlite_db(path, cache_name="verify_cache")
-    con = sqlite3.connect(db_path)
-    cur = con.cursor()
-    rows = cur.execute(
-        """
-        SELECT domain, name, topic_path
-        FROM docs
-        WHERE lower(name)=lower(?) OR lower(topic_path)=lower(?)
-        LIMIT 5
-        """,
-        (query, query),
-    ).fetchall()
-    con.close()
+    with open_readonly_db(path) as con:
+        rows = con.execute(
+            """
+            SELECT domain, name, topic_path
+            FROM docs
+            WHERE lower(name)=lower(?) OR lower(topic_path)=lower(?)
+            LIMIT 5
+            """,
+            (query, query),
+        ).fetchall()
     return len(rows), rows
 
 
@@ -87,7 +86,14 @@ def _manifest_pack_map(artifacts_dir: Path) -> dict[str, list[Path]]:
         kind = kind_map.get(str(payload.get("kind") or "").strip())
         if not kind:
             continue
-        pack_path = artifacts_dir / manifest_path.name.replace(".manifest.json", ".db.zst")
+        stats = payload.get("stats") or {}
+        if payload.get("archive_format") == "zstd_seekable_vfs":
+            pack_name = Path(stats.get("archive_path") or "").name
+            if not pack_name.endswith(VFS_SUFFIX):
+                continue
+        else:
+            pack_name = manifest_path.name.replace(".manifest.json", ".db.zst")
+        pack_path = artifacts_dir / pack_name
         if not pack_path.is_file():
             continue
         result[kind].append(pack_path)
@@ -110,7 +116,7 @@ def _resolve_pack_paths(workspace_root: str | None, artifacts_dir: str | None) -
     base_dir = _resolve_artifacts_dir(workspace_root, artifacts_dir)
     fallback = {
         "metadata": [base_dir / "metadata.kb.db.zst"],
-        "platform": [base_dir / "kb.db.zst"],
+        "platform": [installed_platform_pack(base_dir), base_dir / "kb.db.zst"],
         "code": [base_dir / "code.pack.db.zst"],
         "full": [base_dir / "config.dump.db.zst"],
     }

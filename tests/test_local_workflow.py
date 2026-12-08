@@ -48,6 +48,59 @@ class LocalWorkflow(unittest.TestCase):
         )
         return db, archive
 
+    def test_seekable_help_build_query_and_rebuild_without_cache(self):
+        import sqlite3
+
+        from onec_help.runtime_db import open_readonly_db
+
+        plain, _ = self.build(
+            [{"name": "Структура.Вставить", "summary": "Проверка ключа",
+              "versions": ["8.3.27.1859", "8.5.4.2072"]}]
+        )
+        seekable = self.root / "help.db.zsvfs"
+        manifest = self.root / "help.manifest.json"
+
+        def build_from(base, output):
+            args = builder._parser().parse_args([
+                "help", "--base-pack", str(base), "--db-path", str(self.root / "scratch.db"),
+                "--out-vfs", str(output), "--manifest", str(manifest), "--no-keep-db",
+            ])
+            builder._run_help(args)
+
+        with patch("onec_help.runtime_db.extract_once", side_effect=AssertionError("extraction")):
+            build_from(plain, seekable)
+            rebuilt = self.root / "next.db.zsvfs"
+            build_from(seekable, rebuilt)
+            for pack in (seekable, rebuilt):
+                result = query_pack(pack, "Проверка ключа", version="8.5.4.2072")
+                self.assertEqual(result["route"], "search")
+                self.assertEqual(result["results"], query_pack(plain, "Проверка ключа", version="8.5.4.2072")["results"])
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "readonly"):
+                    with open_readonly_db(pack) as db:
+                        db.execute("DELETE FROM docs")
+        self.assertFalse((self.root / "cache").exists())
+        self.assertFalse((self.root / "scratch.db").exists())
+        stats = json.loads(manifest.read_text())
+        self.assertEqual(stats["archive_format"], "zstd_seekable_vfs")
+        self.assertEqual(stats["stats"]["archive_bytes"], rebuilt.stat().st_size)
+
+    def test_installed_seekable_selection_never_extracts_legacy_archive(self):
+        from onec_help.runtime_db import PLATFORM_PACK_SELECTION
+
+        _, legacy = self.build([{"name": "Структура", "version": "8.5.4.2072"}])
+        target = Path(install_agent._install_codex("onec-context", self.root / "skills")["primary"])
+        artifacts = target / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "platform.kb.db.zst").write_bytes(legacy.read_bytes())
+        (artifacts / PLATFORM_PACK_SELECTION).write_text('"platform.kb.db.zsvfs"')
+        result = subprocess.run(
+            [sys.executable, str(target / "tools/local_kb_query.py"), "--q", "Структура"],
+            capture_output=True, text=True, cwd=self.root,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("No bundled help", result.stderr)
+        self.assertFalse((self.root / "cache").exists())
+
     def test_exact_unicode_all_versions_and_lossless_record(self):
         record = {
             "full_name": "Структура.Вставить",
@@ -76,6 +129,157 @@ class LocalWorkflow(unittest.TestCase):
             query_pack(archive, record["full_name"], version="8.2.1")["found"]
         )
         self.assertTrue(query_pack(archive, "Вставить")["found"])
+
+    def test_help_build_deduplicates_only_exact_content(self):
+        base = {"name": "Тест.Функция", "syntax": "Функция()", "code": "  Строка();"}
+        db, _ = self.build(
+            [
+                {**base, "id": 1, "version": "8.2.19.130", "content_hash": "old"},
+                {**base, "id": 2, "version": "8.3.27.1859", "content_hash": "other"},
+                {**base, "id": 3, "version": "8.5.4.2072", "code": "Строка();"},
+            ]
+        )
+        all_matches = query_pack(db, base["name"], exact=True)["results"]
+        self.assertEqual(len(all_matches), 2)
+        for version in ("8.2.19.130", "8.3.27.1859", "8.5.4.2072"):
+            (result,) = query_pack(
+                db, base["name"], exact=True, version=version, detail="full"
+            )["results"]
+            expected = "Строка();" if version == "8.5.4.2072" else base["code"]
+            self.assertEqual(result["record"]["code"], expected)
+            self.assertIn(version, result["versions"])
+
+    def test_incremental_help_build_and_release_notes_version_filter(self):
+        from onec_help.help_core.release_notes import iter_release_notes
+
+        prior_jsonl = self.root / "jsonl"
+        prior_jsonl.mkdir()
+        (prior_jsonl / "api_topics.jsonl").write_text(json.dumps({
+            "title": "Старая статья", "versions": ["8.3.27.1859", "8.5.4.2072"],
+            "body": "Другой раздел справки."
+        }), encoding="utf-8")
+        _, previous = self.build(
+            [
+                {
+                    "name": "Тест.Функция",
+                    "versions": ["8.3.27.1859", "8.5.4.2072"],
+                    "syntax": "Функция(<Старый>)",
+                },
+            ]
+        )
+        source = self.root / "incoming"
+        source.mkdir()
+        (source / "api_members.jsonl").write_text(
+            json.dumps(
+                {
+                    "name": "Тест.Функция",
+                    "version": "8.5.4.2072",
+                    "syntax": "Функция(<Новый>)",
+                }
+            ),
+            encoding="utf-8",
+        )
+        html = self.root / "notes.html"
+        table = """<table><tr><th>Функциональность</th><th>Как стало</th>
+        <th>Как было</th><th>Результат изменения</th></tr>
+        <tr id="mode"><td>Режим совместимости</td><td>Добавлен режим.</td>
+        <td>Прежний режим.</td><td>Результат.</td></tr>
+        <tr><td></td><td colspan="3"><a href="overview.html">Описание</a></td></tr></table>"""
+        html.write_text(
+            "<h1>Версия 8.5.4</h1><h2>Параметры</h2>"
+            + table
+            + "<h1>Версия 8.5.4.2072</h1><h2>Режим совместимости сборки</h2>"
+            + "<p>Исправлено поведение в сборке.</p>"
+            + "<h1>Версия 8.3.27</h1><h2>Режим совместимости прежде</h2>"
+            + "<p>Так работает старая версия.</p>",
+            encoding="utf-8",
+        )
+        url = "https://example.com/8_5_4_2072/notes.htm"
+        changes = list(iter_release_notes(html, url))
+        self.assertEqual(
+            {row["version"] for row in changes}, {"8.3.27", "8.5.4", "8.5.4.2072"}
+        )
+        self.assertEqual(changes[0]["url"], url + "#mode")
+        self.assertIn("Описание", changes[0]["note"])
+        db, archive = self.root / "new.db", self.root / "new.db.zst"
+        args = builder._parser().parse_args(
+            [
+                "help",
+                "--base-pack",
+                str(previous),
+                "--help-jsonl-dir",
+                str(source),
+                "--platform",
+                "8.5.4.2072",
+                "--release-notes",
+                str(html),
+                url,
+                "--db-path",
+                str(db),
+                "--out-zst",
+                str(archive),
+                "--manifest",
+                str(self.root / "new.manifest.json"),
+            ]
+        )
+        builder._run_help(args)
+        for version, parameter in (("8.3.27.1859", "Старый"), ("8.5.4.2072", "Новый")):
+            (result,) = query_pack(
+                archive, "Тест.Функция", version=version, exact=True
+            )["results"]
+            self.assertIn(parameter, result["syntax"])
+        self.assertTrue(query_pack(archive, "Старая статья", domain="api_topics",
+                                   version="8.5.4.2072", exact=True)["found"])
+        options = {"domain": "release_notes", "version": "8.5.4.2072", "detail": "full"}
+        results = query_pack(archive, "как изменился режим совместимости", **options)[
+            "results"
+        ]
+        self.assertEqual(
+            {v for row in results for v in row["versions"]}, {"8.5.4", "8.5.4.2072"}
+        )
+        self.assertTrue(all(row["source_url"] == url for row in results))
+        self.assertFalse(query_pack(archive, "режим совместимости")["found"])
+        self.assertFalse(
+            query_pack(previous, "режим совместимости", **options)["found"]
+        )
+        self.assertFalse(
+            query_pack(
+                archive,
+                "режим совместимости",
+                domain="release_notes",
+                version="8.5.1.1343",
+            )["found"]
+        )
+
+        rebuilt = self.root / "carry.db"
+        builder._build_help_jsonl(
+            None, rebuilt, self.root / "carry.db.zst", set(), 3000, True, base_db=db
+        )
+        self.assertEqual(
+            len(
+                query_pack(rebuilt, "как изменился режим совместимости", **options)[
+                    "results"
+                ]
+            ),
+            2,
+        )
+        html.write_text(
+            "<h1>Версия 8.3.27</h1><h2>Переход</h2><p>Другая запись.</p>",
+            encoding="utf-8",
+        )
+        builder._build_help_jsonl(
+            None,
+            rebuilt,
+            self.root / "carry.db.zst",
+            set(),
+            3000,
+            True,
+            base_db=db,
+            release_notes=(html, url),
+        )
+        self.assertFalse(
+            query_pack(rebuilt, "как изменился режим совместимости", **options)["found"]
+        )
 
     def test_invalid_fts_operators_are_literal_and_missing_db_not_created(self):
         db, _ = self.build([{"name": "И", "versions": ["v"], "summary": "OR NOT AND"}])
@@ -159,6 +363,28 @@ class LocalWorkflow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 builder._run_help(args)
         self.assertFalse(observed[0].exists())
+
+    def test_failed_install_keeps_previous_archive(self):
+        skill = self.root / "skill"
+        target = skill / "artifacts" / "platform.kb.db.zst"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"old pack")
+        source = self.root / "new.db.zst"
+        source.write_bytes(b"new pack")
+
+        def fail(_source, destination):
+            destination.write_bytes(b"partial pack")
+            raise OSError("fixture copy failure")
+
+        with (
+            patch.object(sys, "argv", ["install-agent", "--agent", "codex", "--platform-pack", str(source)]),
+            patch.object(install_agent, "_install_codex", return_value={"primary": str(skill)}),
+            patch.object(install_agent.shutil, "copy2", side_effect=fail),
+            self.assertRaises(OSError),
+        ):
+            install_agent.main()
+        self.assertEqual(target.read_bytes(), b"old pack")
+        self.assertEqual(list(target.parent.iterdir()), [target])
 
     def test_explicit_new_version_does_not_take_unchanged_shortcut(self):
         manifest = {
@@ -391,6 +617,76 @@ class LocalWorkflow(unittest.TestCase):
         assert "Неопределено" in params[0]["description"]
         assert "500" in params[1]["description"]
         assert all(item["name"].startswith("<") for item in params)
+
+    def test_hbk_overloads_and_full_article_remain_searchable_in_sqlite(self):
+        from onec_help.knowledge.help_structured import build_structured_api_snapshot
+
+        version = "8.5.1.1343"
+        unpacked = self.root / "unpacked"
+        book = unpacked / version / "shcntx_ru"
+        method = book / "objects" / "TestType" / "methods" / "Open.html"
+        method.parent.mkdir(parents=True)
+        method.write_text(
+            """<body><h1 class="V8SH_pagetitle">Тип.Получить (TestType.Open)</h1>
+            <p class="V8SH_chapter">Вариант синтаксиса: По имени</p>
+            <p class="V8SH_chapter">Синтаксис:</p>Получить(&lt;Имя&gt;)
+            <p class="V8SH_chapter">Параметры:</p>
+            <div class="V8SH_rubric">&lt;Имя&gt; (обязательный)</div>Тип: Строка.
+            <p class="V8SH_chapter">Вариант синтаксиса: По пути</p>
+            <p class="V8SH_chapter">Синтаксис:</p>Получить(&lt;ОсобыйПуть&gt;)
+            <p class="V8SH_chapter">Параметры:</p>
+            <div class="V8SH_rubric">&lt;ОсобыйПуть&gt; (обязательный)</div>Тип: Строка.
+            <p class="V8SH_chapter">Параметры:</p>
+            <div class="V8SH_rubric">&lt;Режим&gt; (необязательный)</div>Тип: Число.
+            <p class="V8SH_chapter">Описание варианта метода:</p>Получает по пути.
+            <p class="V8SH_chapter">Доступность:</p>Сервер.
+            </body>""",
+            encoding="utf-8",
+        )
+        article = book / "Article.html"
+        article.write_text(
+            "<body><p>Ограничение до заголовка</p><h1>Проверочная статья</h1><div>Начало<br>"
+            + "текст " * 3100
+            + '<p>Текст<a href="#link"> ссылки </a>сохранён.</p>'
+            + "<ul><li>Раздел<ul><li>Подраздел</li></ul></li>"
+            + "<li>Ещё пункт</li></ul><ul><ul>"
+            + "<li>Завершающая формулировка</li></ul></ul></div></body>",
+            encoding="utf-8",
+        )
+        source = self.root / "jsonl"
+        build_structured_api_snapshot(output_dir=source, unpacked_dir=unpacked)
+        db = self.root / "help.db"
+        builder._build_help_jsonl(
+            jsonl_dir=source,
+            db_path=db,
+            out_zst=self.root / "help.db.zst",
+            selected_versions={version},
+            max_payload_chars=200,
+            keep_db=True,
+        )
+        api = query_pack(db, "Тип.Получить", domain="api_members", exact=True)
+        compact = api["results"][0]
+        self.assertEqual(compact["syntax"], "Получить(<Имя>)")
+        self.assertEqual(
+            compact["overloads"],
+            [
+                {"syntax": "Получить(<Имя>)", "label": "По имени"},
+                {"syntax": "Получить(<ОсобыйПуть>)", "label": "По пути"},
+            ],
+        )
+        search = query_pack(db, "ОсобыйПуть", domain="api_members", detail="full")
+        overloads = search["results"][0]["record"]["overloads"]
+        self.assertEqual(overloads[0]["params"][0]["name"], "<Имя> (обязательный)")
+        self.assertEqual(overloads[1]["params"][0]["name"], "<ОсобыйПуть> (обязательный)")
+        self.assertEqual(overloads[1]["params"][1]["name"], "<Режим> (необязательный)")
+        self.assertEqual(overloads[1]["description"], "Получает по пути.")
+        result = query_pack(db, "Завершающая формулировка", domain="api_topics", detail="full")
+        body = result["results"][0]["record"]["body"]
+        self.assertGreater(len(body), 12000)
+        self.assertTrue(body.startswith("Ограничение до заголовка"))
+        self.assertIn("Текст [ссылки](#link) сохранён.", body)
+        self.assertIn("\n  - Подраздел", body)
+        self.assertTrue(body.endswith("- Завершающая формулировка"))
 
     def test_code_dom_preserves_spacing_comments_and_entity_literals(self):
         from bs4 import BeautifulSoup

@@ -154,6 +154,7 @@ def export_bundle(workspace_root: Path, output_dir: Path, bundle_name: str) -> P
         (REPO_ROOT / "scripts" / "fetch_its_v8std.py", bundle_root / "tools" / "fetch_its_v8std.py"),
         (REPO_ROOT / "src" / "onec_help" / "__init__.py", bundle_root / "src" / "onec_help" / "__init__.py"),
         (REPO_ROOT / "src" / "onec_help" / "runtime_db.py", bundle_root / "src" / "onec_help" / "runtime_db.py"),
+        (REPO_ROOT / "src" / "onec_help" / "seekable_vfs.py", bundle_root / "src" / "onec_help" / "seekable_vfs.py"),
         (REPO_ROOT / "src" / "onec_help" / "workspace_manifest.py", bundle_root / "src" / "onec_help" / "workspace_manifest.py"),
         (REPO_ROOT / "src" / "onec_help" / "zstd_compat.py", bundle_root / "src" / "onec_help" / "zstd_compat.py"),
         (REPO_ROOT / "tools" / "1c" / "README.md", bundle_root / "tools" / "1c" / "README.md"),
@@ -180,7 +181,7 @@ def export_bundle(workspace_root: Path, output_dir: Path, bundle_name: str) -> P
     for target_name, pack_name, pack_path in _iter_manifest_packs(manifest):
         if not pack_path.is_file():
             raise FileNotFoundError(f"workspace pack is missing: {pack_path}")
-        pack_manifest = pack_path.parent.parent / "manifests" / pack_path.name.replace(".db.zst", ".manifest.json")
+        pack_manifest = pack_path.parent.parent / "manifests" / re.sub(r"\.db\.(?:zst|zsvfs)$", ".manifest.json", pack_path.name)
         if not pack_manifest.is_file():
             raise FileNotFoundError(f"workspace pack manifest is missing: {pack_manifest}")
         pack_dst = bundle_root / "artifacts" / pack_path.name

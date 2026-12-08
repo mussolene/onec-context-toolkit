@@ -9,9 +9,11 @@ description = "Source-first local context toolkit for 1C: ConfigDump, code, meta
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "apsw>=3.50,<4",
     "beautifulsoup4>=4.12",
     "certifi>=2024.8.30",
     "defusedxml>=0.7",
+    "pyzstd>=0.19,<0.20",
     "tree-sitter>=0.25",
     "tree-sitter-bsl>=0.1.0",
     "zstandard>=0.23",

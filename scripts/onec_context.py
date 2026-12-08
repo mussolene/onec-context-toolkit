@@ -79,7 +79,12 @@ def _ensure_local_runtime() -> Path:
     bootstrap_script = REPO_ROOT / "scripts" / "bootstrap.py"
     env = dict(os.environ)
     env["ONEC_CONTEXT_SKIP_AUTO_BOOTSTRAP"] = "1"
-    subprocess.run([sys.executable, str(bootstrap_script), "--deps-only"], check=True, env=env)
+    subprocess.run(
+        [sys.executable, str(bootstrap_script), "--deps-only"],
+        check=True,
+        env=env,
+        stdout=sys.stderr,
+    )
     if python_bin.is_file():
         return python_bin
     return Path(sys.executable)

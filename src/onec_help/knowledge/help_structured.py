@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 from ..help_core.html2md import (
     _read_html_file,
     extract_outgoing_links,
+    extract_v8sh_overloads,
     extract_v8sh_sections,
     html_to_md_content,
     iter_unpacked_hbk_html_files,
@@ -1425,7 +1426,7 @@ def extract_structured_records_from_html_topic(
     if sections["note"]:
         intro_parts.append(sections["note"])
     intro = _normalize_text("\n\n".join(part for part in intro_parts if part))
-    return _build_structured_records(
+    records = _build_structured_records(
         title=page_title,
         payload_title=title,
         intro=intro,
@@ -1437,6 +1438,21 @@ def extract_structured_records_from_html_topic(
         breadcrumb=derived_breadcrumb,
         hbk_label=hbk_label,
     )
+    overloads = extract_v8sh_overloads(soup)
+    if overloads:
+        object_record, member_record, _, _ = records
+        record = member_record or object_record
+        if record is not None:
+            record["overloads"] = [
+                {
+                    **overload,
+                    "syntax": _clean_syntax(overload["syntax"]),
+                    "params": _parse_param_lines(overload.get("params", "")),
+                    "source_params": overload.get("params", ""),
+                }
+                for overload in overloads
+            ]
+    return records
 
 
 def extract_api_records_from_topic(
@@ -1679,28 +1695,24 @@ def _build_topic_record(
     hbk_label: str,
 ) -> dict[str, Any] | None:
     """Build a general-documentation topic record from HTML that has no structured API sections."""
-    md = html_to_md_content(html_path)
+    md = html_to_md_content(html_path, full_body=True)
     if not md or not md.strip():
         return None
 
     # Extract title from first h1 line, use rest as body
     lines = md.strip().splitlines()
     doc_title = title
-    body_lines_start = 0
     for i, line in enumerate(lines):
         if line.startswith("# "):
             doc_title = line[2:].strip()
-            body_lines_start = i + 1
+            del lines[i]
             break
     doc_title = doc_title or title
     if not doc_title:
         return None
-    body = "\n".join(lines[body_lines_start:]).strip()
+    body = "\n".join(lines).strip()
     if not body:
         return None
-
-    max_body = env_config.get_help_topic_body_max_chars()
-    body_stored = body if max_body <= 0 else body[:max_body]
 
     summary = _compact_summary(body, 500)
     kind = _topic_doc_kind(topic_path)
@@ -1711,7 +1723,7 @@ def _build_topic_record(
         "kind": kind,
         "title": doc_title,
         "summary": summary,
-        "body": body_stored,
+        "body": body,
         "hbk_label": hbk_label,
         "topic_path": topic_path,
         "version": version,
